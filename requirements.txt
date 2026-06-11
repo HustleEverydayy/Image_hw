@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+python-multipart
+paddleocr
+opencv-python-headless
+pillow
+numpy
+requests
+pydantic
+aiofiles

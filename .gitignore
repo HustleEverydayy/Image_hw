@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+.paddle_cache/
+.paddleocr/
+*.png
+!samples/psychologies_fr.jpg
+!samples/paper_figure.png
+.venv/
+__pycache__/
