@@ -6,6 +6,12 @@ from app.schemas import Bbox
 
 logger = logging.getLogger(__name__)
 
+# --- Mask dilation constants (tune here to adjust residue coverage) ---
+# MASK_DILATE_KERNEL: structuring element size (px); minimum coverage per box
+# MASK_DILATE_ITER:   dilation passes; each adds ~KERNEL/2 px of coverage
+MASK_DILATE_KERNEL = 5
+MASK_DILATE_ITER   = 3
+
 _lama = None
 
 
@@ -82,11 +88,13 @@ def remove_text(
 
         crop = image[y1:y2, x1:x2]
 
-        dilate_px = max(8, int(box_h * 0.25))
+        # Adaptive kernel grows with glyph height; MASK_DILATE_KERNEL is the floor.
+        # MASK_DILATE_ITER passes ensure antialiased stroke edges are fully covered.
+        dilate_px = max(MASK_DILATE_KERNEL, int(box_h * 0.20))
         tmp = np.zeros((img_h, img_w), dtype=np.uint8)
         cv2.fillPoly(tmp, [pts], 255)
         kernel = np.ones((dilate_px, dilate_px), np.uint8)
-        tmp = cv2.dilate(tmp, kernel, iterations=1)
+        tmp = cv2.dilate(tmp, kernel, iterations=MASK_DILATE_ITER)
 
         if is_flat_background(crop):
             # Solid-color region: fill directly from surrounding ring — no blurring
