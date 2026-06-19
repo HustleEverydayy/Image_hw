@@ -13,11 +13,14 @@ _ocr_instance: PaddleOCR | None = None
 # --- Detection tuning constants (adjust here, not buried in code) ---
 # Higher limit_side_len → smaller text is caught (default PaddleOCR 960)
 OCR_DET_LIMIT_SIDE_LEN  = 1536
-# Lower det_thresh / box_thresh → more candidate boxes recalled
+# det_thresh: lower = more candidate pixels recalled as text
 OCR_DET_DB_THRESH       = 0.2
-OCR_DET_DB_BOX_THRESH   = 0.3   # 0.3 is already below spec's 0.4 for more recall
-# Higher unclip_ratio → boxes are expanded outward; helps mask cover full glyph edges
-OCR_DET_DB_UNCLIP_RATIO = 2.2
+# box_thresh: confidence gate on box acceptance; 0.4 balances recall vs. noise
+OCR_DET_DB_BOX_THRESH   = 0.4
+# unclip_ratio: controls how much each detected box expands outward.
+# Keep near default (1.5) — recall is handled by thresh/resolution, not inflation.
+# Inflating this causes oversized masks → LaMa blurs large face/background areas.
+OCR_DET_DB_UNCLIP_RATIO = 1.6
 
 
 def _get_ocr() -> PaddleOCR:
