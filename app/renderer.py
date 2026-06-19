@@ -198,11 +198,12 @@ def render(image_bgr: np.ndarray, items: list[RenderItem]) -> np.ndarray:
 
         # For forced multi-line: lower min_size so the loop can reach a font
         # where min_lines * line_h * 1.1 <= box_h.
-        # Derivation: at min_size, total_h ≈ min_lines * min_size * 1.265 ≤ box_h
-        # → min_size ≤ box_h / (min_lines * 1.265)
-        # Use divisor 1.5 for a comfortable margin.
+        # NotoSansTC reports line_h (ascent+descent) ≈ font_size × 1.45,
+        # so the real minimum satisfying the constraint is:
+        #   font_size ≤ box_h / (min_lines × 1.45 × 1.1) ≈ box_h / (min_lines × 1.6)
+        # Use divisor 1.8 to give a comfortable margin below that boundary.
         if min_lines > 1:
-            min_size = max(6, int(box_h / (min_lines * 1.5)))
+            min_size = max(6, int(box_h / (min_lines * 1.8)))
         else:
             min_size = max(10, int(box_h * 0.3))
 
