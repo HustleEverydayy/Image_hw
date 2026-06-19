@@ -22,35 +22,51 @@ def _measure_width(text: str, font: ImageFont.FreeTypeFont) -> int:
     return bbox[2] - bbox[0]
 
 
-def _estimate_color(region: np.ndarray) -> tuple[int, int, int]:
-    """Sample dominant text color from a BGR crop of the original image."""
-    if region is None or region.size == 0:
+# k-means cluster ratio above which we pick by contrast rather than minority size.
+# When text and background occupy nearly equal pixel counts (e.g. dense bold type),
+# the "minority = text" heuristic breaks down; contrast is more reliable.
+KMEANS_MINORITY_RATIO_THRESH = 0.40
+
+
+def _sample_text_color(region_bgr: np.ndarray) -> tuple[int, int, int]:
+    """k-means (k=2) text-color sampling on a BGR image crop.
+
+    Returns an RGB tuple suitable for PIL drawing.
+    Text pixels are assumed to be the minority cluster; when both clusters
+    are roughly equal in size, the cluster with higher contrast against the
+    other (background) is chosen instead.
+    """
+    if region_bgr is None or region_bgr.size == 0:
         return (255, 255, 255)
 
-    region_rgb = cv2.cvtColor(region, cv2.COLOR_BGR2RGB)
-    gray = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
+    px = region_bgr.reshape(-1, 3).astype(np.float32)
 
-    if gray.size < 9:
-        mean_rgb = region_rgb.mean(axis=(0, 1))
-        lum = 0.299 * mean_rgb[0] + 0.587 * mean_rgb[1] + 0.114 * mean_rgb[2]
+    if len(px) < 4:
+        # Too few pixels for clustering — fall back to luminance heuristic
+        mean_bgr = px.mean(axis=0)
+        lum = 0.114 * mean_bgr[0] + 0.587 * mean_bgr[1] + 0.299 * mean_bgr[2]
         return (255, 255, 255) if lum < 128 else (0, 0, 0)
 
-    _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    mean_gray = gray.mean()
+    _, labels, centers = cv2.kmeans(
+        px, 2, None,
+        (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 10, 1.0),
+        3, cv2.KMEANS_PP_CENTERS,
+    )
+    counts = np.bincount(labels.flatten())
+    minority = int(np.argmin(counts))
+    majority = int(np.argmax(counts))
 
-    if mean_gray > 127:
-        text_mask = thresh == 0   # dark text on light bg
+    if counts[minority] / counts.sum() > KMEANS_MINORITY_RATIO_THRESH:
+        # Both clusters nearly equal — pick whichever contrasts more against the other
+        bg = centers[majority]
+        d0 = np.linalg.norm(centers[0] - bg)
+        d1 = np.linalg.norm(centers[1] - bg)
+        text_bgr = centers[int(np.argmax([d0, d1]))]
     else:
-        text_mask = thresh == 255  # light text on dark bg
+        text_bgr = centers[minority]
 
-    if text_mask.sum() < 5:
-        mean_rgb = region_rgb.mean(axis=(0, 1))
-        lum = 0.299 * mean_rgb[0] + 0.587 * mean_rgb[1] + 0.114 * mean_rgb[2]
-        return (255, 255, 255) if lum < 128 else (0, 0, 0)
-
-    text_pixels = region_rgb[text_mask]
-    median_rgb = np.median(text_pixels, axis=0).astype(int)
-    return (int(median_rgb[0]), int(median_rgb[1]), int(median_rgb[2]))
+    b, g, r = int(text_bgr[0]), int(text_bgr[1]), int(text_bgr[2])
+    return (r, g, b)  # BGR → RGB for PIL
 
 
 def _is_cjk(text: str) -> bool:
@@ -177,7 +193,7 @@ def render(image_bgr: np.ndarray, items: list[RenderItem]) -> np.ndarray:
         cx = (x1 + x2) / 2
         cy = (y1 + y2) / 2
 
-        text_color = _estimate_color(item.src_color_region)
+        text_color = _sample_text_color(item.src_color_region)
 
         # Number of source lines this block was merged from.
         min_lines = max(1, item.source_line_count)
