@@ -184,8 +184,15 @@ def render(image_bgr: np.ndarray, items: list[RenderItem]) -> np.ndarray:
 
         _, text_color = block_bg_and_text_color(item.src_color_region)
 
-        # Number of source lines this block was merged from.
-        min_lines = max(1, item.source_line_count)
+        # Number of source lines to target for layout.
+        # For CJK output each character packs ~3× the information of a Latin letter,
+        # so the translation is always shorter than the source.  Forcing min_lines
+        # equal to the source line count produces many thin, tiny-font lines.
+        # Cap it at ⌈source_line_count/3⌉ for CJK; keep full count for Latin.
+        if _is_cjk(item.text):
+            min_lines = max(1, (item.source_line_count + 2) // 3)
+        else:
+            min_lines = max(1, item.source_line_count)
 
         font_size = max(int(box_h * 0.9), 12)
 
