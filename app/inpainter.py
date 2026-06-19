@@ -13,6 +13,11 @@ logger = logging.getLogger(__name__)
 MASK_DILATE_RATIO  = 0.15   # fraction of glyph height to expand
 MASK_DILATE_MAX_PX = 6      # hard ceiling (px); prevents blur on photo regions
 
+# Std-dev threshold for the ring pixels surrounding a text box.
+# Ring std < this → background is solid colour → use flat fill (preserves labels/circles).
+# Ring std ≥ this → photo/complex background → use LaMa.
+RING_STD_FLAT_THRESH = 18
+
 _lama = None
 
 
@@ -34,11 +39,25 @@ def warmup_lama() -> None:
     _get_lama()
 
 
-def is_flat_background(crop_bgr: np.ndarray, std_threshold: float = 18.0) -> bool:
-    """Return True when the crop's color std is low enough to be solid-color background."""
-    if crop_bgr.size == 0:
-        return True
-    return float(crop_bgr.reshape(-1, 3).std(axis=0).mean()) < std_threshold
+def is_flat_background(img: np.ndarray, mask: np.ndarray) -> bool:
+    """Judge background type from the ring of pixels surrounding the mask.
+
+    Measuring the ring (not the box interior) avoids text pixels inflating
+    the variance and causing solid-colour backgrounds (red labels, circles)
+    to be misclassified as complex/photo regions.
+    """
+    ring_big = cv2.dilate(mask, np.ones((9, 9), np.uint8))
+    ring = cv2.bitwise_and(ring_big, cv2.bitwise_not(mask))
+    ys, xs = np.where(ring > 0)
+    if len(xs) > 0:
+        ring_px = img[ys, xs].astype(np.float32)
+    else:
+        # No ring pixels (box touches image edge) — fall back to mask interior
+        ys_m, xs_m = np.where(mask > 0)
+        if len(xs_m) == 0:
+            return True
+        ring_px = img[ys_m, xs_m].astype(np.float32)
+    return float(ring_px.std(axis=0).mean()) < RING_STD_FLAT_THRESH
 
 
 def _ring_color(src_img: np.ndarray, mask: np.ndarray) -> tuple[int, int, int]:
@@ -97,8 +116,10 @@ def remove_text(
         if dilate_px > 0:
             tmp = cv2.dilate(tmp, np.ones((dilate_px, dilate_px), np.uint8), iterations=1)
 
-        if is_flat_background(crop):
-            # Solid-color region: fill directly from surrounding ring — no blurring
+        if is_flat_background(image, tmp):
+            # Solid-colour region: fill from the surrounding ring colour.
+            # The original background (red label, white box, etc.) is preserved;
+            # only the text strokes are overwritten.
             b, g, r = _ring_color(image, tmp)
             result[tmp > 0] = [b, g, r]
             flat_debug = cv2.bitwise_or(flat_debug, tmp)
