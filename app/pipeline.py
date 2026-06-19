@@ -14,6 +14,11 @@ _translator: Translator | None = None
 # Raise to suppress noisy low-contrast detections; lower to keep more text.
 OCR_CONF_MIN = 0.60
 
+# IoU threshold for duplicate-box suppression on the render set.
+# Overlapping boxes above this value are considered the same text region;
+# only the highest-confidence one is kept for rendering.
+IOU_DEDUP_THRESH = 0.40
+
 # CJK detection for translation-quality check
 _CJK_RE = re.compile(r"[一-鿿]")
 
@@ -33,6 +38,32 @@ def _crop(image: np.ndarray, bbox: list[tuple[int, int]]) -> np.ndarray:
     if x2 <= x1 or y2 <= y1:
         return np.zeros((1, 1, 3), dtype=np.uint8)
     return image[y1:y2, x1:x2]
+
+
+def _xyxy(block: OcrBlock) -> tuple[int, int, int, int]:
+    xs = [p[0] for p in block.bbox]
+    ys = [p[1] for p in block.bbox]
+    return int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys))
+
+
+def _iou(a: OcrBlock, b: OcrBlock) -> float:
+    ax0, ay0, ax1, ay1 = _xyxy(a)
+    bx0, by0, bx1, by1 = _xyxy(b)
+    ix0, iy0 = max(ax0, bx0), max(ay0, by0)
+    ix1, iy1 = min(ax1, bx1), min(ay1, by1)
+    inter = max(ix1 - ix0, 0) * max(iy1 - iy0, 0)
+    union = (ax1 - ax0) * (ay1 - ay0) + (bx1 - bx0) * (by1 - by0) - inter
+    return inter / max(union, 1)
+
+
+def _dedup_boxes(blocks: list[OcrBlock]) -> list[OcrBlock]:
+    """NMS-style dedup: keep highest-confidence box when IoU > IOU_DEDUP_THRESH."""
+    sorted_blocks = sorted(blocks, key=lambda b: b.confidence, reverse=True)
+    kept: list[OcrBlock] = []
+    for block in sorted_blocks:
+        if all(_iou(block, k) < IOU_DEDUP_THRESH for k in kept):
+            kept.append(block)
+    return kept
 
 
 def _translation_ok(src: str, out: str, target_lang: str) -> bool:
@@ -79,12 +110,14 @@ def translate_image(image_bytes: bytes, target: str, source: str | None) -> byte
     # This is the only way to guarantee zero residual source text.
     all_inpaint_bboxes = [b.bbox for b in to_process]
 
-    # ── RENDER CANDIDATES = high-confidence only ─────────────────────────────
+    # ── RENDER CANDIDATES = high-confidence, NMS-deduped ─────────────────────
     # Low-confidence boxes are erased but never drawn (avoids rendering OCR noise).
+    # Dedup removes duplicate detections that would stack translated glyphs.
     render_candidates = [b for b in to_process if b.confidence >= OCR_CONF_MIN]
+    render_candidates = _dedup_boxes(render_candidates)
 
     logger.info(
-        "Blocks: %d total, %d render candidates (conf≥%.2f)",
+        "Blocks: %d total, %d render candidates after conf(≥%.2f)+dedup",
         len(to_process), len(render_candidates), OCR_CONF_MIN,
     )
 
