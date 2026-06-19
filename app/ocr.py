@@ -10,6 +10,15 @@ logger = logging.getLogger(__name__)
 _LANG = os.environ.get("OCR_LANG", "french")
 _ocr_instance: PaddleOCR | None = None
 
+# --- Detection tuning constants (adjust here, not buried in code) ---
+# Higher limit_side_len → smaller text is caught (default PaddleOCR 960)
+OCR_DET_LIMIT_SIDE_LEN  = 1536
+# Lower det_thresh / box_thresh → more candidate boxes recalled
+OCR_DET_DB_THRESH       = 0.2
+OCR_DET_DB_BOX_THRESH   = 0.3   # 0.3 is already below spec's 0.4 for more recall
+# Higher unclip_ratio → boxes are expanded outward; helps mask cover full glyph edges
+OCR_DET_DB_UNCLIP_RATIO = 2.2
+
 
 def _get_ocr() -> PaddleOCR:
     global _ocr_instance
@@ -18,10 +27,10 @@ def _get_ocr() -> PaddleOCR:
             use_textline_orientation=True,
             lang=_LANG,
             device="gpu",
-            # Lower thresholds = more boxes detected; larger unclip = wider box coverage
-            text_det_thresh=0.2,
-            text_det_box_thresh=0.3,
-            text_det_unclip_ratio=2.0,
+            text_det_limit_side_len=OCR_DET_LIMIT_SIDE_LEN,
+            text_det_thresh=OCR_DET_DB_THRESH,
+            text_det_box_thresh=OCR_DET_DB_BOX_THRESH,
+            text_det_unclip_ratio=OCR_DET_DB_UNCLIP_RATIO,
         )
     return _ocr_instance
 
