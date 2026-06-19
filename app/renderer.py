@@ -182,7 +182,7 @@ def render(image_bgr: np.ndarray, items: list[RenderItem]) -> np.ndarray:
         cx = (x1 + x2) / 2
         cy = (y1 + y2) / 2
 
-        bg_color_rgb, text_color = block_bg_and_text_color(item.src_color_region)
+        _, text_color = block_bg_and_text_color(item.src_color_region)
 
         # Number of source lines this block was merged from.
         min_lines = max(1, item.source_line_count)
@@ -239,16 +239,19 @@ def render(image_bgr: np.ndarray, items: list[RenderItem]) -> np.ndarray:
         if best_font is None:
             continue
 
-        # Stroke / outline for legibility
+        # Stroke / outline for legibility — use pixel-mean bg (same as before Patch A)
+        # so that the contrast threshold behaves identically to the pre-patch baseline.
         use_stroke   = False
         stroke_color = None
-        tc       = np.array(text_color, dtype=float)
-        bg       = np.array(bg_color_rgb, dtype=float)
-        contrast = np.abs(tc - bg).mean()
-        if contrast < 60:
-            use_stroke   = True
-            lum          = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2]
-            stroke_color = (0, 0, 0) if lum > 128 else (255, 255, 255)
+        if item.src_color_region is not None and item.src_color_region.size > 0:
+            mean_bg  = cv2.cvtColor(item.src_color_region, cv2.COLOR_BGR2RGB).mean(axis=(0, 1))
+            tc       = np.array(text_color, dtype=float)
+            bg       = np.array(mean_bg, dtype=float)
+            contrast = np.abs(tc - bg).mean()
+            if contrast < 60:
+                use_stroke   = True
+                lum          = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2]
+                stroke_color = (0, 0, 0) if lum > 128 else (255, 255, 255)
 
         # Shadow for large hero titles
         is_hero       = box_h > img_h * 0.05
