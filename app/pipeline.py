@@ -19,8 +19,19 @@ OCR_CONF_MIN = 0.60
 # only the highest-confidence one is kept for rendering.
 IOU_DEDUP_THRESH = 0.40
 
-# CJK detection for translation-quality check
-_CJK_RE = re.compile(r"[一-鿿]")
+# --- Translation-quality constants ---
+# Max Latin characters allowed to remain in a zh translation.
+# Covers short brand abbreviations (e.g. "A型") but blocks half-translated French.
+PARTIAL_LATIN_TOLERANCE = 2
+_CJK_RE   = re.compile(r"[一-鿿]")
+_LATIN_RE = re.compile(r"[A-Za-zÀ-ÿ]")
+
+# Injected into the retry prompt when the first attempt fails quality check.
+_RETRY_INSTRUCTION = (
+    "Translate EVERYTHING into Traditional Chinese, including "
+    "single words, ALL-CAPS labels and headings. Output ONLY "
+    "Traditional Chinese characters, leave NO source-language words."
+)
 
 
 def _get_translator() -> Translator:
@@ -67,15 +78,43 @@ def _dedup_boxes(blocks: list[OcrBlock]) -> list[OcrBlock]:
 
 
 def _translation_ok(src: str, out: str, target_lang: str) -> bool:
-    """Return False when the translation is empty, unchanged, or missing CJK for zh targets."""
+    """Return False when the output is empty, unchanged, or fails language-specific checks."""
     out = out.strip()
     if not out:
         return False
     if out == src.strip():
-        return False  # translator silently returned source → failure
+        return False  # translator returned source unchanged → silent failure
     if target_lang.startswith("zh"):
-        return _CJK_RE.search(out) is not None
+        if _CJK_RE.search(out) is None:
+            return False  # no CJK at all: completely untranslated
+        latin_count = len(_LATIN_RE.findall(out))
+        if latin_count > PARTIAL_LATIN_TOLERANCE:
+            return False  # half-translated: too many source-language chars remain
+        return True
     return True
+
+
+def _translate_with_retry(
+    translator: Translator,
+    text: str,
+    target: str,
+    source: str | None,
+) -> tuple[str, bool]:
+    """Translate with one automatic retry using a stricter prompt on quality failure."""
+    try:
+        out = translator.translate(text, target, source)
+        if not _translation_ok(text, out, target):
+            logger.info("Quality check failed for %r, retrying with stricter prompt", text[:40])
+            out = translator.translate(text, target, source,
+                                       extra_instruction=_RETRY_INSTRUCTION)
+        ok = _translation_ok(text, out, target)
+        if not ok:
+            logger.info("Still failed after retry for %r → block will be left blank", text[:40])
+    except Exception as e:
+        logger.warning("Translation exception for %r: %s", text[:40], e)
+        out = ""
+        ok = False
+    return out, ok
 
 
 def translate_image(image_bytes: bytes, target: str, source: str | None) -> bytes:
@@ -127,17 +166,7 @@ def translate_image(image_bytes: bytes, target: str, source: str | None) -> byte
     ok_flags: list[bool] = []
 
     for b in render_candidates:
-        try:
-            tr = translator.translate(b.text, target, source)
-            ok = _translation_ok(b.text, tr, target)
-        except Exception as e:
-            logger.warning("Translation failed for %r: %s", b.text[:40], e)
-            tr = ""
-            ok = False
-
-        if not ok:
-            logger.info("Translation not accepted for %r → block will be left blank", b.text[:40])
-
+        tr, ok = _translate_with_retry(translator, b.text, target, source)
         translations.append(tr)
         ok_flags.append(ok)
 

@@ -68,7 +68,8 @@ def _call_ollama(base_url: str, model: str, prompt: str, timeout: int = 120) -> 
 
 @runtime_checkable
 class Translator(Protocol):
-    def translate(self, text: str, target: str, source: str | None = None) -> str: ...
+    def translate(self, text: str, target: str, source: str | None = None,
+                  extra_instruction: str | None = None) -> str: ...
 
 
 class OllamaTranslator:
@@ -84,25 +85,31 @@ class OllamaTranslator:
         except Exception:
             return False
 
-    def _raw_translate(self, text: str, lang_name: str) -> str:
+    def _raw_translate(self, text: str, lang_name: str,
+                        extra_instruction: str | None = None) -> str:
         prompt = PROMPT_TEMPLATE.format(lang_name=lang_name, text=text)
+        if extra_instruction:
+            # Insert the extra instruction between the header and source text
+            header, rest = prompt.split("\n\nSOURCE TEXT:", 1)
+            prompt = f"{header}\n{extra_instruction}\n\nSOURCE TEXT:{rest}"
         return _call_ollama(self.base_url, self.model, prompt)
 
-    def translate(self, text: str, target: str, source: str | None = None) -> str:
-        key = (text, source, target)
+    def translate(self, text: str, target: str, source: str | None = None,
+                  extra_instruction: str | None = None) -> str:
+        key = (text, source, target, extra_instruction)
         if key in self._cache:
             return self._cache[key]
 
         lang_name = LANG_NAMES.get(target, target)
         try:
-            raw = self._raw_translate(text, lang_name)
+            raw = self._raw_translate(text, lang_name, extra_instruction)
             result = _clean_translation(raw, text)
 
             # Length guard: if output is suspiciously long, retry once
             if len(result) > len(text) * MAX_LENGTH_RATIO:
                 logger.warning("Translation too long (%d > %d*3), retrying: %r",
                                len(result), len(text), result[:60])
-                raw2 = self._raw_translate(text, lang_name)
+                raw2 = self._raw_translate(text, lang_name, extra_instruction)
                 result2 = _clean_translation(raw2, text)
                 if len(result2) <= len(text) * MAX_LENGTH_RATIO:
                     result = result2
@@ -139,7 +146,8 @@ class HFTranslator:
             torch_dtype="auto",
         )
 
-    def translate(self, text: str, target: str, source: str | None = None) -> str:
+    def translate(self, text: str, target: str, source: str | None = None,
+                  extra_instruction: str | None = None) -> str:
         key = (text, source, target)
         if key in self._cache:
             return self._cache[key]
@@ -180,7 +188,8 @@ class ArgosTranslator:
         except Exception as e:
             logger.warning("ArgosTranslate setup failed: %s", e)
 
-    def translate(self, text: str, target: str, source: str | None = None) -> str:
+    def translate(self, text: str, target: str, source: str | None = None,
+                  extra_instruction: str | None = None) -> str:
         key = (text, source, target)
         if key in self._cache:
             return self._cache[key]
