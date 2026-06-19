@@ -13,3 +13,4 @@ build/
 !samples/paper_figure.png
 .venv/
 __pycache__/
+CLAUDE_CODE_TASK*.md
