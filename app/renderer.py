@@ -22,30 +22,25 @@ def _measure_width(text: str, font: ImageFont.FreeTypeFont) -> int:
     return bbox[2] - bbox[0]
 
 
-# k-means cluster ratio above which we pick by contrast rather than minority size.
-# When text and background occupy nearly equal pixel counts (e.g. dense bold type),
-# the "minority = text" heuristic breaks down; contrast is more reliable.
-KMEANS_MINORITY_RATIO_THRESH = 0.40
+def block_bg_and_text_color(
+    crop_bgr: np.ndarray,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """Estimate (bg_rgb, text_rgb) entirely from pixels inside the crop.
 
-
-def _sample_text_color(region_bgr: np.ndarray) -> tuple[int, int, int]:
-    """k-means (k=2) text-color sampling on a BGR image crop.
-
-    Returns an RGB tuple suitable for PIL drawing.
-    Text pixels are assumed to be the minority cluster; when both clusters
-    are roughly equal in size, the cluster with higher contrast against the
-    other (background) is chosen instead.
+    Uses k-means(k=2): majority cluster = background, minority = text strokes.
+    Both colours returned as RGB tuples suitable for PIL drawing.
     """
-    if region_bgr is None or region_bgr.size == 0:
-        return (255, 255, 255)
+    if crop_bgr is None or crop_bgr.size < 4:
+        return (255, 255, 255), (0, 0, 0)
 
-    px = region_bgr.reshape(-1, 3).astype(np.float32)
+    px = crop_bgr.reshape(-1, 3).astype(np.float32)
 
     if len(px) < 4:
-        # Too few pixels for clustering — fall back to luminance heuristic
         mean_bgr = px.mean(axis=0)
         lum = 0.114 * mean_bgr[0] + 0.587 * mean_bgr[1] + 0.299 * mean_bgr[2]
-        return (255, 255, 255) if lum < 128 else (0, 0, 0)
+        if lum < 128:
+            return (0, 0, 0), (255, 255, 255)
+        return (255, 255, 255), (0, 0, 0)
 
     _, labels, centers = cv2.kmeans(
         px, 2, None,
@@ -53,20 +48,14 @@ def _sample_text_color(region_bgr: np.ndarray) -> tuple[int, int, int]:
         3, cv2.KMEANS_PP_CENTERS,
     )
     counts = np.bincount(labels.flatten())
-    minority = int(np.argmin(counts))
-    majority = int(np.argmax(counts))
+    bg_idx = int(np.argmax(counts))   # majority = background
+    tx_idx = int(np.argmin(counts))   # minority = text strokes
 
-    if counts[minority] / counts.sum() > KMEANS_MINORITY_RATIO_THRESH:
-        # Both clusters nearly equal — pick whichever contrasts more against the other
-        bg = centers[majority]
-        d0 = np.linalg.norm(centers[0] - bg)
-        d1 = np.linalg.norm(centers[1] - bg)
-        text_bgr = centers[int(np.argmax([d0, d1]))]
-    else:
-        text_bgr = centers[minority]
+    def _to_rgb(arr: np.ndarray) -> tuple[int, int, int]:
+        b, g, r = int(arr[0]), int(arr[1]), int(arr[2])
+        return (r, g, b)
 
-    b, g, r = int(text_bgr[0]), int(text_bgr[1]), int(text_bgr[2])
-    return (r, g, b)  # BGR → RGB for PIL
+    return _to_rgb(centers[bg_idx]), _to_rgb(centers[tx_idx])
 
 
 def _is_cjk(text: str) -> bool:
@@ -193,7 +182,7 @@ def render(image_bgr: np.ndarray, items: list[RenderItem]) -> np.ndarray:
         cx = (x1 + x2) / 2
         cy = (y1 + y2) / 2
 
-        text_color = _sample_text_color(item.src_color_region)
+        bg_color_rgb, text_color = block_bg_and_text_color(item.src_color_region)
 
         # Number of source lines this block was merged from.
         min_lines = max(1, item.source_line_count)
@@ -253,15 +242,13 @@ def render(image_bgr: np.ndarray, items: list[RenderItem]) -> np.ndarray:
         # Stroke / outline for legibility
         use_stroke   = False
         stroke_color = None
-        if item.src_color_region is not None and item.src_color_region.size > 0:
-            mean_bg  = cv2.cvtColor(item.src_color_region, cv2.COLOR_BGR2RGB).mean(axis=(0, 1))
-            tc       = np.array(text_color, dtype=float)
-            bg       = np.array(mean_bg, dtype=float)
-            contrast = np.abs(tc - bg).mean()
-            if contrast < 60:
-                use_stroke   = True
-                lum          = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2]
-                stroke_color = (0, 0, 0) if lum > 128 else (255, 255, 255)
+        tc       = np.array(text_color, dtype=float)
+        bg       = np.array(bg_color_rgb, dtype=float)
+        contrast = np.abs(tc - bg).mean()
+        if contrast < 60:
+            use_stroke   = True
+            lum          = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2]
+            stroke_color = (0, 0, 0) if lum > 128 else (255, 255, 255)
 
         # Shadow for large hero titles
         is_hero       = box_h > img_h * 0.05

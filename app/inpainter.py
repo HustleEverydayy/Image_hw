@@ -21,6 +21,26 @@ RING_STD_FLAT_THRESH = 18
 _lama = None
 
 
+def _block_bg_color(crop_bgr: np.ndarray) -> tuple[int, int, int]:
+    """Return the majority k-means cluster of the crop as BGR — the background color.
+
+    Using the crop interior (not the outer ring) avoids sampling the photo
+    background outside solid-colour blocks (red labels, white boxes, etc.).
+    """
+    if crop_bgr is None or crop_bgr.size < 4:
+        return (255, 255, 255)
+    px = crop_bgr.reshape(-1, 3).astype(np.float32)
+    _, labels, centers = cv2.kmeans(
+        px, 2, None,
+        (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 10, 1.0),
+        3, cv2.KMEANS_PP_CENTERS,
+    )
+    counts = np.bincount(labels.flatten())
+    bg_idx = int(np.argmax(counts))
+    c = centers[bg_idx]
+    return int(c[0]), int(c[1]), int(c[2])  # BGR
+
+
 def _get_lama():
     global _lama
     if _lama is None:
@@ -117,10 +137,11 @@ def remove_text(
             tmp = cv2.dilate(tmp, np.ones((dilate_px, dilate_px), np.uint8), iterations=1)
 
         if is_flat_background(image, tmp):
-            # Solid-colour region: fill from the surrounding ring colour.
-            # The original background (red label, white box, etc.) is preserved;
-            # only the text strokes are overwritten.
-            b, g, r = _ring_color(image, tmp)
+            # Solid-colour region: fill with the in-block background colour
+            # (majority k-means cluster of the crop interior).  This avoids
+            # sampling the outer ring which can hit the dark photo background
+            # outside solid colour blocks like red labels or white boxes.
+            b, g, r = _block_bg_color(crop)
             result[tmp > 0] = [b, g, r]
             flat_debug = cv2.bitwise_or(flat_debug, tmp)
         else:
