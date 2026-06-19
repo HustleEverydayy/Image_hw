@@ -1,10 +1,19 @@
 import os
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.responses import Response, FileResponse
 from fastapi.staticfiles import StaticFiles
 from app.pipeline import translate_image
+from app.inpainter import warmup_lama
 
-app = FastAPI(title="Image Translation Service")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    warmup_lama()
+    yield
+
+
+app = FastAPI(title="Image Translation Service", lifespan=lifespan)
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
