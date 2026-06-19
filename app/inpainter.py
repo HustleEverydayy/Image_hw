@@ -7,10 +7,11 @@ from app.schemas import Bbox
 logger = logging.getLogger(__name__)
 
 # --- Mask dilation constants (tune here to adjust residue coverage) ---
-# MASK_DILATE_KERNEL: structuring element size (px); minimum coverage per box
-# MASK_DILATE_ITER:   dilation passes; each adds ~KERNEL/2 px of coverage
-MASK_DILATE_KERNEL = 5
-MASK_DILATE_ITER   = 3
+# Dilation = box_height * RATIO, capped at MAX_PX.
+# This keeps small text tight and prevents large-title masks from bleeding
+# into adjacent face/background pixels and over-loading LaMa.
+MASK_DILATE_RATIO  = 0.15   # fraction of glyph height to expand
+MASK_DILATE_MAX_PX = 6      # hard ceiling (px); prevents blur on photo regions
 
 _lama = None
 
@@ -88,13 +89,13 @@ def remove_text(
 
         crop = image[y1:y2, x1:x2]
 
-        # Adaptive kernel grows with glyph height; MASK_DILATE_KERNEL is the floor.
-        # MASK_DILATE_ITER passes ensure antialiased stroke edges are fully covered.
-        dilate_px = max(MASK_DILATE_KERNEL, int(box_h * 0.20))
+        # Dilate proportionally to glyph height, but cap at MAX_PX so large
+        # titles don't create masks that swallow adjacent face/background pixels.
+        dilate_px = int(min(max(box_h * MASK_DILATE_RATIO, 1), MASK_DILATE_MAX_PX))
         tmp = np.zeros((img_h, img_w), dtype=np.uint8)
         cv2.fillPoly(tmp, [pts], 255)
-        kernel = np.ones((dilate_px, dilate_px), np.uint8)
-        tmp = cv2.dilate(tmp, kernel, iterations=MASK_DILATE_ITER)
+        if dilate_px > 0:
+            tmp = cv2.dilate(tmp, np.ones((dilate_px, dilate_px), np.uint8), iterations=1)
 
         if is_flat_background(crop):
             # Solid-color region: fill directly from surrounding ring — no blurring
