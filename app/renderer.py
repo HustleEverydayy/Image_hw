@@ -1,3 +1,4 @@
+import math
 import os
 import numpy as np
 import cv2
@@ -7,19 +8,17 @@ from app.schemas import RenderItem
 
 ASSETS_DIR = os.path.join(os.path.dirname(__file__), "..", "assets", "fonts")
 NOTO_TC = os.path.join(ASSETS_DIR, "NotoSansTC-Regular.otf")
+FALLBACK_FONT = NOTO_TC
 
-FALLBACK_FONT = NOTO_TC  # Noto supports Latin too
+# Layout constants — font-independent design choices, not font-specific measurements.
+LINE_SPACING = 1.15   # multiplier on measured (ascent+descent) for inter-line gap
+MIN_FONT_SIZE = 10    # absolute floor to prevent unreadably tiny text
 
 
 def _aabb(bbox: list[tuple[int, int]]) -> tuple[int, int, int, int]:
     xs = [p[0] for p in bbox]
     ys = [p[1] for p in bbox]
     return int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys))
-
-
-def _measure_width(text: str, font: ImageFont.FreeTypeFont) -> int:
-    bbox = font.getbbox(text)
-    return bbox[2] - bbox[0]
 
 
 def block_bg_and_text_color(
@@ -66,111 +65,113 @@ def _is_cjk(text: str) -> bool:
     return False
 
 
-def _force_split(text: str, min_lines: int) -> list[str]:
-    """
-    Split text into exactly min_lines groups as evenly as possible.
-    CJK: split by characters; Latin: split by words.
-    """
-    if _is_cjk(text):
-        chars = list(text)
-        n = len(chars)
-        if n <= min_lines:
-            return [c for c in chars if c] or [text]
-        lines: list[str] = []
-        start = 0
-        for line_idx in range(min_lines):
-            remaining_lines = min_lines - line_idx
-            remaining_chars = n - start
-            line_len = max(1, -(-remaining_chars // remaining_lines))  # ceiling division
-            chunk = "".join(chars[start : start + line_len])
-            if chunk:
-                lines.append(chunk)
-            start += line_len
-            if start >= n:
-                break
-        return lines or [text]
-    else:
-        words = text.split()
-        n_words = len(words)
-        if n_words <= 1:
-            return [text]
-        lines = []
-        start = 0
-        for line_idx in range(min_lines):
-            remaining_lines = min_lines - line_idx
-            remaining_words = n_words - start
-            if remaining_words <= 0:
-                break
-            count = max(1, -(-remaining_words // remaining_lines))
-            chunk = " ".join(words[start : start + count])
-            if chunk:
-                lines.append(chunk)
-            start += count
-        return lines or [text]
-
-
-def _wrap_text(
+def _latin_wrap(
     text: str,
     font: ImageFont.FreeTypeFont,
-    max_w: int,
-    min_lines: int = 1,
+    box_w: int,
+    draw: ImageDraw.ImageDraw,
 ) -> list[str]:
-    """
-    Wrap text to fit within max_w pixels per line.
-    If min_lines > 1 and the natural wrap produces fewer lines,
-    force-split into at least min_lines groups.
-    """
-    if _is_cjk(text):
-        lines, cur = [], ""
-        for ch in text:
-            if _measure_width(cur + ch, font) <= max_w:
-                cur += ch
+    """Word-based wrap for Latin text; char-wise fallback for over-long single words."""
+    words = text.split()
+    lines, cur = [], ""
+    for word in words:
+        trial = (cur + " " + word).strip()
+        if draw.textlength(trial, font=font) <= box_w:
+            cur = trial
+        else:
+            if cur:
+                lines.append(cur)
+            if draw.textlength(word, font=font) > box_w:
+                tmp = ""
+                for ch in word:
+                    if draw.textlength(tmp + ch, font=font) <= box_w:
+                        tmp += ch
+                    else:
+                        if tmp:
+                            lines.append(tmp)
+                        tmp = ch
+                cur = tmp
             else:
-                if cur:
-                    lines.append(cur)
-                cur = ch
-        if cur:
-            lines.append(cur)
-        natural = lines or [text]
-    else:
-        words = text.split()
-        lines, cur = [], ""
-        for word in words:
-            trial = (cur + " " + word).strip()
-            if _measure_width(trial, font) <= max_w:
-                cur = trial
-            else:
-                if cur:
-                    lines.append(cur)
-                if _measure_width(word, font) > max_w:
-                    tmp = ""
-                    for ch in word:
-                        if _measure_width(tmp + ch, font) <= max_w:
-                            tmp += ch
-                        else:
-                            if tmp:
-                                lines.append(tmp)
-                            tmp = ch
-                    cur = tmp
-                else:
-                    cur = word
-        if cur:
-            lines.append(cur)
-        natural = lines or [text]
+                cur = word
+    if cur:
+        lines.append(cur)
+    return lines or [text]
 
-    if min_lines > 1 and len(natural) < min_lines:
-        forced = _force_split(text, min_lines)
-        # Only use forced split if every line fits in max_w
-        if all(_measure_width(ln, font) <= max_w for ln in forced):
-            return forced
 
-    return natural
+def balanced_wrap(
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    box_w: int,
+    draw: ImageDraw.ImageDraw,
+) -> list[str]:
+    """Balanced CJK wrap: fewest lines possible, characters evenly distributed.
+
+    Computes the minimum number of lines needed at the current font size by
+    measuring the full rendered width, then evenly slices characters across
+    that many lines.  Avoids greedy splits that break logical word units
+    (e.g. 情/感 split across lines by a fill-first algorithm).
+    """
+    full_w = draw.textlength(text, font=font)
+    n_lines = max(1, math.ceil(full_w / box_w)) if box_w > 0 else 1
+    while True:
+        per = math.ceil(len(text) / n_lines)
+        lines = [text[i : i + per] for i in range(0, len(text), per)]
+        if all(draw.textlength(ln, font=font) <= box_w for ln in lines):
+            return lines
+        n_lines += 1
+        if n_lines > len(text):
+            return list(text)
+
+
+def fit_font(
+    lines_fn,
+    font_path: str,
+    box_w: int,
+    box_h: int,
+    draw: ImageDraw.ImageDraw,
+) -> tuple[int, list[str]]:
+    """Binary-search for the largest font where all wrapped lines fit the box.
+
+    Uses font.getmetrics() for the actual measured line height — no font-specific
+    magic divisors.  Works correctly with any TTF/OTF file.
+
+    lines_fn(font) -> list[str]: returns the text layout for a given font.
+    """
+    hi = max(MIN_FONT_SIZE, int(box_h * 1.1))
+    lo = MIN_FONT_SIZE
+    best_size = MIN_FONT_SIZE
+    try:
+        best_lines: list[str] = lines_fn(ImageFont.truetype(font_path, MIN_FONT_SIZE))
+    except Exception:
+        return MIN_FONT_SIZE, [""]
+
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        try:
+            font = ImageFont.truetype(font_path, mid)
+        except Exception:
+            hi = mid - 1
+            continue
+        lines = lines_fn(font)
+        ascent, descent = font.getmetrics()
+        line_h = (ascent + descent) * LINE_SPACING
+        total_h = line_h * len(lines)
+        max_w = max((draw.textlength(ln, font=font) for ln in lines), default=0)
+        if total_h <= box_h and max_w <= box_w:
+            best_size, best_lines = mid, lines
+            lo = mid + 1
+        else:
+            hi = mid - 1
+
+    return best_size, best_lines
 
 
 def render(image_bgr: np.ndarray, items: list[RenderItem]) -> np.ndarray:
     img_h, img_w = image_bgr.shape[:2]
     pil_img = Image.fromarray(cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB))
     draw = ImageDraw.Draw(pil_img)
+
+    font_path = NOTO_TC if os.path.exists(NOTO_TC) else None
 
     for item in items:
         if not item.text.strip():
@@ -184,72 +185,25 @@ def render(image_bgr: np.ndarray, items: list[RenderItem]) -> np.ndarray:
 
         _, text_color = block_bg_and_text_color(item.src_color_region)
 
-        # Number of source lines to target for layout.
-        # For CJK output each character packs ~3× the information of a Latin letter,
-        # so the translation is always shorter than the source.  Forcing min_lines
-        # equal to the source line count produces many thin, tiny-font lines.
-        # Cap it at ⌈source_line_count/3⌉ for CJK; keep full count for Latin.
-        if _is_cjk(item.text):
-            min_lines = max(1, (item.source_line_count + 2) // 3)
-        else:
-            min_lines = max(1, item.source_line_count)
-
-        font_size = max(int(box_h * 0.9), 12)
-
-        # For forced multi-line: lower min_size so the loop can reach a font
-        # where min_lines * line_h * 1.1 <= box_h.
-        # NotoSansTC reports line_h (ascent+descent) ≈ font_size × 1.45,
-        # so the real minimum satisfying the constraint is:
-        #   font_size ≤ box_h / (min_lines × 1.45 × 1.1) ≈ box_h / (min_lines × 1.6)
-        # Use divisor 1.8 to give a comfortable margin below that boundary.
-        if min_lines > 1:
-            min_size = max(6, int(box_h / (min_lines * 1.8)))
-        else:
-            min_size = max(10, int(box_h * 0.3))
-
-        font_path = NOTO_TC if os.path.exists(NOTO_TC) else None
-
-        best_font  = None
-        best_lines: list[str] = [item.text]
-
-        while font_size >= min_size:
+        if font_path:
+            if _is_cjk(item.text):
+                lines_fn = lambda f, t=item.text, bw=box_w: balanced_wrap(t, f, bw, draw)
+            else:
+                lines_fn = lambda f, t=item.text, bw=box_w: _latin_wrap(t, f, bw, draw)
+            font_size, best_lines = fit_font(lines_fn, font_path, box_w, box_h, draw)
             try:
-                font = (
-                    ImageFont.truetype(font_path, font_size)
-                    if font_path
-                    else ImageFont.load_default()
-                )
+                best_font = ImageFont.truetype(font_path, font_size)
             except Exception:
-                font = ImageFont.load_default()
-                best_font  = font
+                best_font = ImageFont.load_default()
                 best_lines = [item.text]
-                break
+                font_size = MIN_FONT_SIZE
+        else:
+            best_font = ImageFont.load_default()
+            best_lines = [item.text]
+            font_size = MIN_FONT_SIZE
 
-            try:
-                ascent, descent = font.getmetrics()
-                line_h = ascent + descent
-            except Exception:
-                line_h = font_size
-
-            lines   = _wrap_text(item.text, font, box_w, min_lines=min_lines)
-            total_h = len(lines) * line_h * 1.1
-            max_w   = max(_measure_width(line, font) for line in lines)
-
-            if max_w <= box_w and total_h <= box_h:
-                best_font  = font
-                best_lines = lines
-                break
-
-            best_font  = font
-            best_lines = lines
-            font_size -= 2
-
-        if best_font is None:
-            continue
-
-        # Stroke / outline for legibility — use pixel-mean bg (same as before Patch A)
-        # so that the contrast threshold behaves identically to the pre-patch baseline.
-        use_stroke   = False
+        # Stroke / outline — pixel-mean bg keeps contrast logic stable across blocks.
+        use_stroke = False
         stroke_color = None
         if item.src_color_region is not None and item.src_color_region.size > 0:
             mean_bg  = cv2.cvtColor(item.src_color_region, cv2.COLOR_BGR2RGB).mean(axis=(0, 1))
@@ -261,29 +215,21 @@ def render(image_bgr: np.ndarray, items: list[RenderItem]) -> np.ndarray:
                 lum          = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2]
                 stroke_color = (0, 0, 0) if lum > 128 else (255, 255, 255)
 
-        # Shadow for large hero titles
         is_hero       = box_h > img_h * 0.05
         shadow_offset = max(1, font_size // 20) if is_hero else 0
 
-        try:
-            ascent, descent = best_font.getmetrics()
-            line_h = float(ascent + descent)
-        except Exception:
-            line_h = float(font_size)
+        ascent, descent = best_font.getmetrics()
+        line_h  = float((ascent + descent) * LINE_SPACING)
+        total_h = len(best_lines) * line_h
 
-        total_h = len(best_lines) * line_h * 1.1
-
-        # Anchor text block at the bbox center (same position as original text).
-        # Clamp so the block never starts above y1 — this is the hard constraint
-        # requested by the user: rendered text must not exceed the merged bbox.
+        # Anchor text block at the bbox center; clamp so block never starts above y1.
         draw_y = max(float(y1), cy - total_h / 2)
 
         for line in best_lines:
-            # Stop drawing if the next line would overflow the bbox bottom
             if draw_y + line_h > float(y2) + 2:
                 break
 
-            line_w = _measure_width(line, best_font)
+            line_w = draw.textlength(line, font=best_font)
             draw_x = cx - line_w / 2
 
             if shadow_offset > 0:
@@ -301,6 +247,6 @@ def render(image_bgr: np.ndarray, items: list[RenderItem]) -> np.ndarray:
             else:
                 draw.text((draw_x, draw_y), line, font=best_font, fill=text_color)
 
-            draw_y += line_h * 1.1
+            draw_y += line_h
 
     return cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
