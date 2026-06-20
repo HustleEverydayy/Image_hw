@@ -29,6 +29,7 @@ def _get_ocr() -> PaddleOCR:
         _ocr_instance = PaddleOCR(
             use_textline_orientation=True,
             lang=_LANG,
+            ocr_version="PP-OCRv5",
             device="gpu",
             text_det_limit_side_len=OCR_DET_LIMIT_SIDE_LEN,
             text_det_thresh=OCR_DET_DB_THRESH,
