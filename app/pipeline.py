@@ -33,6 +33,14 @@ _RETRY_INSTRUCTION = (
     "Traditional Chinese characters, leave NO source-language words."
 )
 
+# For short labels/single words: injected on the FIRST attempt so the LLM
+# knows not to echo the source word back.
+SINGLE_WORD_MAX_LEN = 12
+_SHORT_PHRASE_INSTRUCTION = (
+    "This is a short label or single word. Translate its meaning into "
+    "Traditional Chinese — do NOT keep the original word in any language."
+)
+
 
 def _get_translator() -> Translator:
     global _translator
@@ -101,8 +109,10 @@ def _translate_with_retry(
     source: str | None,
 ) -> tuple[str, bool]:
     """Translate with one automatic retry using a stricter prompt on quality failure."""
+    short = len(text.strip()) <= SINGLE_WORD_MAX_LEN
+    first_extra = _SHORT_PHRASE_INSTRUCTION if short else None
     try:
-        out = translator.translate(text, target, source)
+        out = translator.translate(text, target, source, extra_instruction=first_extra)
         if not _translation_ok(text, out, target):
             logger.info("Quality check failed for %r, retrying with stricter prompt", text[:40])
             out = translator.translate(text, target, source,
@@ -134,7 +144,7 @@ def translate_image(image_bytes: bytes, target: str, source: str | None) -> byte
         _, buf = cv2.imencode(".png", img)
         return buf.tobytes()
 
-    blocks = block_merger.merge(raw_blocks, img_h=img.shape[0])
+    blocks = block_merger.merge(raw_blocks, img_h=img.shape[0], img=img)
 
     # Formula blocks stay untouched; everything else enters the erase pipeline.
     to_process, _formula_keep = formula_filter.split(blocks)

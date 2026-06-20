@@ -1,5 +1,6 @@
 import logging
 import statistics
+import numpy as np
 from app.schemas import OcrBlock
 from app.ocr import bbox_to_xyxy
 
@@ -8,6 +9,11 @@ logger = logging.getLogger(__name__)
 X_OVERLAP_MIN    = 0.30
 V_GAP_RATIO_MAX  = 1.20
 HEIGHT_RATIO_MAX = 1.40
+
+# Horizontal (same-line) merge parameters.
+H_MERGE_GAP_RATIO = 1.2   # gap between right edge of A and left edge of B < avg_h × this
+H_Y_CENTER_RATIO  = 0.50  # y-center difference < avg_h × this → same row
+H_COLOR_THRESH    = 50    # BGR L2 distance; blocks must share similar dominant colour
 
 # Post-filter: reject merged groups that look like accidental over-merges.
 # 50% chosen so the big SORTIR DE / LA DÉPENDANCE / AFFECTIVE title (~42% tall)
@@ -41,7 +47,124 @@ def _avg_height(a: tuple, b: tuple) -> float:
     return ((ay2 - ay1) + (by2 - by1)) / 2.0
 
 
-def merge(blocks: list[OcrBlock], img_h: int = 0) -> list[OcrBlock]:
+def _dom_color(img: np.ndarray, xyxy: tuple) -> tuple[int, int, int]:
+    """Most-common 16-unit quantised BGR bucket of a crop."""
+    x1, y1, x2, y2 = xyxy
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(img.shape[1], x2), min(img.shape[0], y2)
+    if x2 <= x1 or y2 <= y1:
+        return (128, 128, 128)
+    px = (img[y1:y2, x1:x2].reshape(-1, 3).astype(np.int32) // 16) * 16
+    colors, counts = np.unique(px, axis=0, return_counts=True)
+    d = colors[int(np.argmax(counts))]
+    return int(d[0]), int(d[1]), int(d[2])
+
+
+def _merge_horizontal(
+    blocks: list[OcrBlock],
+    img: "np.ndarray | None" = None,
+) -> list[OcrBlock]:
+    """Merge blocks that sit on the same visual line with a small horizontal gap.
+
+    Runs AFTER the vertical merge so multi-line titles are already consolidated.
+    Only merges left-to-right neighbours that are close in y-centre, similar in
+    height, within H_MERGE_GAP_RATIO × avg_height horizontally, and (when an
+    image is supplied) share a similar dominant colour.
+    """
+    if len(blocks) <= 1:
+        return blocks
+
+    xyxys = [bbox_to_xyxy(b.bbox) for b in blocks]
+    n = len(blocks)
+    colors: list = [_dom_color(img, xy) for xy in xyxys] if img is not None else [None] * n
+
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(x: int, y: int) -> None:
+        parent[find(x)] = find(y)
+
+    merge_log: list[str] = []
+    # Process pairs in left-to-right order
+    order = sorted(range(n), key=lambda i: xyxys[i][0])
+
+    for ii in range(len(order)):
+        for jj in range(ii + 1, len(order)):
+            i, j = order[ii], order[jj]
+            ai, aj = xyxys[i], xyxys[j]
+
+            # j must be to the right and not overlapping i
+            gap = aj[0] - ai[2]
+            if gap < 0:
+                continue
+
+            hi = ai[3] - ai[1]
+            hj = aj[3] - aj[1]
+            if hi == 0 or hj == 0:
+                continue
+            avg_h = (hi + hj) / 2.0
+
+            if gap >= avg_h * H_MERGE_GAP_RATIO:
+                continue  # too far apart
+
+            cy_i = (ai[1] + ai[3]) / 2.0
+            cy_j = (aj[1] + aj[3]) / 2.0
+            if abs(cy_i - cy_j) > avg_h * H_Y_CENTER_RATIO:
+                continue  # different rows
+
+            if (hi / hj if hi > hj else hj / hi) > HEIGHT_RATIO_MAX:
+                continue  # very different font sizes
+
+            if colors[i] is not None and colors[j] is not None:
+                dist = float(np.linalg.norm(np.array(colors[i]) - np.array(colors[j])))
+                if dist >= H_COLOR_THRESH:
+                    continue  # different dominant colours → different visual regions
+
+            if find(i) != find(j):
+                merge_log.append(
+                    f"  H-MERGE #{i} {blocks[i].text!r:.25s} ↔"
+                    f" #{j} {blocks[j].text!r:.25s}"
+                    f"  (gap={gap:.0f}px avg_h={avg_h:.0f}px)"
+                )
+                union(i, j)
+
+    if merge_log:
+        logger.info("block_merger horizontal merges:\n%s", "\n".join(merge_log))
+
+    groups: dict[int, list[int]] = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+
+    result: list[OcrBlock] = []
+    for indices in groups.values():
+        if len(indices) == 1:
+            result.append(blocks[indices[0]])
+            continue
+        indices_sorted = sorted(indices, key=lambda i: xyxys[i][0])  # left to right
+        all_pts = [pt for i in indices_sorted for pt in blocks[i].bbox]
+        xs = [p[0] for p in all_pts]
+        ys = [p[1] for p in all_pts]
+        x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
+        text = " ".join(blocks[i].text for i in indices_sorted)
+        conf = max(blocks[i].confidence for i in indices_sorted)
+        src_lines = max(getattr(blocks[i], "source_line_count", 1) for i in indices_sorted)
+        result.append(OcrBlock(
+            text=text,
+            bbox=[(x1, y1), (x2, y1), (x2, y2), (x1, y2)],
+            confidence=conf,
+            source_line_count=src_lines,
+        ))
+
+    logger.info("block_merger horizontal: %d → %d blocks", n, len(result))
+    return result
+
+
+def merge(blocks: list[OcrBlock], img_h: int = 0, img: "np.ndarray | None" = None) -> list[OcrBlock]:
     if not blocks:
         return blocks
 
@@ -160,4 +283,7 @@ def merge(blocks: list[OcrBlock], img_h: int = 0) -> list[OcrBlock]:
         logger.info("block_merger post-filter rejections:\n%s", "\n".join(reject_log))
 
     logger.info("block_merger: %d raw → %d merged blocks", n, len(merged))
+
+    # Second pass: merge same-line horizontal neighbours (e.g. "COUPLE, FAMILLE, AMIS").
+    merged = _merge_horizontal(merged, img=img)
     return merged
