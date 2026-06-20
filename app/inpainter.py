@@ -19,6 +19,7 @@ MASK_DILATE_MAX_PX = 6      # hard ceiling (px); prevents blur on photo regions
 # Photos/faces never have a single colour this dominant.
 FLAT_DOMINANT_RATIO   = 0.40   # pixel fraction threshold; raise → stricter (fewer flat)
 FLAT_COLOR_TOLERANCE  = 35     # L2 distance in BGR to group pixels into the bucket
+FLAT_BG_STD_MAX      = 30     # K-means fallback: max per-channel std of bg cluster
 
 _lama = None
 
@@ -51,6 +52,70 @@ def is_flat_block(crop_bgr: np.ndarray) -> bool:
         return False
     _, ratio = dominant_color_ratio(crop_bgr)
     return ratio >= FLAT_DOMINANT_RATIO
+
+
+def _flat_fill_color(crop_bgr: np.ndarray) -> tuple[bool, np.ndarray]:
+    """Return (is_flat, fill_colour_BGR).
+
+    For wide crops (aspect ratio > 2 — typical of horizontally-merged blocks like
+    "COUPLE, FAMILLE, AMIS"), quantisation can fail because:
+      - JPEG noise spreads similar whites across multiple 16-unit buckets.
+      - A small concentrated colour (e.g. red from an adjacent block touching the
+        bottom edge of the merged bbox) wins the bucket count even when it is a
+        minority by area.
+
+    Strategy:
+      1. Sub-band majority vote (fast, works for most cases).
+      2. K-means K=2 fallback (background vs text) — robust to JPEG variation and
+         edge contamination; the majority cluster is the background.
+    """
+    if crop_bgr is None or crop_bgr.size < 9:
+        return False, np.array([128, 128, 128])
+
+    h, w = crop_bgr.shape[:2]
+
+    if w > 2 * h:
+        n_sub = min(5, max(2, w // max(h, 1)))
+        step = w // n_sub
+        flat_flags: list[bool] = []
+        colors: list[np.ndarray] = []
+        for i in range(n_sub):
+            sc = crop_bgr[:, i * step: (i + 1) * step]
+            if sc.size < 9:
+                continue
+            dom, ratio = dominant_color_ratio(sc)
+            flat_flags.append(ratio >= FLAT_DOMINANT_RATIO)
+            colors.append(dom)
+        if flat_flags and sum(flat_flags) > len(flat_flags) / 2:
+            flat_colors = [c for c, f in zip(colors, flat_flags) if f]
+            return True, np.round(np.mean(flat_colors, axis=0)).astype(int)
+
+        # Sub-band voting failed.  K-means K=2 on the full crop separates the
+        # large background region from the smaller text/glyph region even when
+        # the background colour varies due to JPEG compression or edge overlap.
+        # Guard: require the majority cluster's per-channel std to be low so
+        # that photo backgrounds (which always have a "majority" colour) are
+        # not mistakenly classified as solid-colour regions.
+        px = crop_bgr.reshape(-1, 3).astype(np.float32)
+        if len(px) >= 4:
+            _, labels, centers = cv2.kmeans(
+                px, 2, None,
+                (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 10, 1.0),
+                3, cv2.KMEANS_PP_CENTERS,
+            )
+            flat_labels = labels.flatten()
+            counts = np.bincount(flat_labels)
+            bg_idx = int(np.argmax(counts))
+            bg_frac = float(counts[bg_idx]) / len(flat_labels)
+            bg_pixels = px[flat_labels == bg_idx]
+            bg_std = float(bg_pixels.std(axis=0).mean())
+            if bg_frac >= FLAT_DOMINANT_RATIO and bg_std <= FLAT_BG_STD_MAX:
+                return True, centers[bg_idx].round().astype(int)
+
+        return False, (colors[0] if colors else np.array([128, 128, 128]))
+
+    dom, ratio = dominant_color_ratio(crop_bgr)
+    return ratio >= FLAT_DOMINANT_RATIO, dom
 
 
 def _get_lama():
@@ -116,11 +181,11 @@ def remove_text(
         if dilate_px > 0:
             tmp = cv2.dilate(tmp, np.ones((dilate_px, dilate_px), np.uint8), iterations=1)
 
-        if is_flat_block(crop):
+        flat, dom_color = _flat_fill_color(crop)
+        if flat:
             # Solid-colour block: fill with the dominant colour sampled from
-            # the box interior (avoids reading the photo background outside
-            # the label/white-box boundary).
-            dom_color, _ = dominant_color_ratio(crop)
+            # the box interior.  For horizontally-merged wide blocks, the colour
+            # is the mean of individual sub-band dominant colours.
             result[tmp > 0] = [int(dom_color[0]), int(dom_color[1]), int(dom_color[2])]
             flat_debug = cv2.bitwise_or(flat_debug, tmp)
         else:
