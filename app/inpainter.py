@@ -13,32 +13,44 @@ logger = logging.getLogger(__name__)
 MASK_DILATE_RATIO  = 0.15   # fraction of glyph height to expand
 MASK_DILATE_MAX_PX = 6      # hard ceiling (px); prevents blur on photo regions
 
-# Std-dev threshold for the ring pixels surrounding a text box.
-# Ring std < this → background is solid colour → use flat fill (preserves labels/circles).
-# Ring std ≥ this → photo/complex background → use LaMa.
-RING_STD_FLAT_THRESH = 18
+# Dominant-colour ratio thresholds for flat-block detection.
+# Check the box INTERIOR: if one quantised colour bucket covers ≥ FLAT_DOMINANT_RATIO
+# of all pixels (within FLAT_COLOR_TOLERANCE distance), it's a solid-colour block.
+# Photos/faces never have a single colour this dominant.
+FLAT_DOMINANT_RATIO   = 0.40   # pixel fraction threshold; raise → stricter (fewer flat)
+FLAT_COLOR_TOLERANCE  = 35     # L2 distance in BGR to group pixels into the bucket
 
 _lama = None
 
 
-def _block_bg_color(crop_bgr: np.ndarray) -> tuple[int, int, int]:
-    """Return the majority k-means cluster of the crop as BGR — the background color.
+def dominant_color_ratio(crop_bgr: np.ndarray) -> tuple[np.ndarray, float]:
+    """Return (dominant BGR colour, fraction of pixels near that colour).
 
-    Using the crop interior (not the outer ring) avoids sampling the photo
-    background outside solid-colour blocks (red labels, white boxes, etc.).
+    Quantises to 16-unit buckets, finds the most-common bucket, then computes
+    the real mean of pixels within FLAT_COLOR_TOLERANCE of that bucket centre.
     """
-    if crop_bgr is None or crop_bgr.size < 4:
-        return (255, 255, 255)
-    px = crop_bgr.reshape(-1, 3).astype(np.float32)
-    _, labels, centers = cv2.kmeans(
-        px, 2, None,
-        (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 10, 1.0),
-        3, cv2.KMEANS_PP_CENTERS,
-    )
-    counts = np.bincount(labels.flatten())
-    bg_idx = int(np.argmax(counts))
-    c = centers[bg_idx]
-    return int(c[0]), int(c[1]), int(c[2])  # BGR
+    px = crop_bgr.reshape(-1, 3).astype(np.int32)
+    q = (px // 16) * 16
+    colors, counts = np.unique(q, axis=0, return_counts=True)
+    dom_bucket = colors[np.argmax(counts)]
+    dist = np.linalg.norm(px - dom_bucket, axis=1)
+    near_mask = dist < FLAT_COLOR_TOLERANCE
+    ratio = float(near_mask.mean())
+    near = px[near_mask]
+    dom_real = near.mean(axis=0).astype(int) if len(near) else dom_bucket
+    return dom_real, ratio
+
+
+def is_flat_block(crop_bgr: np.ndarray) -> bool:
+    """True when the box interior has a single dominant colour (solid-colour background).
+
+    Checks the crop INTERIOR so even if the outer ring hits the photo background
+    (as with a red label overlaid on a photo), the decision is still correct.
+    """
+    if crop_bgr is None or crop_bgr.size < 9:
+        return False
+    _, ratio = dominant_color_ratio(crop_bgr)
+    return ratio >= FLAT_DOMINANT_RATIO
 
 
 def _get_lama():
@@ -57,38 +69,6 @@ def _get_lama():
 def warmup_lama() -> None:
     """Pre-load LaMa model at startup to avoid first-request latency."""
     _get_lama()
-
-
-def is_flat_background(img: np.ndarray, mask: np.ndarray) -> bool:
-    """Judge background type from the ring of pixels surrounding the mask.
-
-    Measuring the ring (not the box interior) avoids text pixels inflating
-    the variance and causing solid-colour backgrounds (red labels, circles)
-    to be misclassified as complex/photo regions.
-    """
-    ring_big = cv2.dilate(mask, np.ones((9, 9), np.uint8))
-    ring = cv2.bitwise_and(ring_big, cv2.bitwise_not(mask))
-    ys, xs = np.where(ring > 0)
-    if len(xs) > 0:
-        ring_px = img[ys, xs].astype(np.float32)
-    else:
-        # No ring pixels (box touches image edge) — fall back to mask interior
-        ys_m, xs_m = np.where(mask > 0)
-        if len(xs_m) == 0:
-            return True
-        ring_px = img[ys_m, xs_m].astype(np.float32)
-    return float(ring_px.std(axis=0).mean()) < RING_STD_FLAT_THRESH
-
-
-def _ring_color(src_img: np.ndarray, mask: np.ndarray) -> tuple[int, int, int]:
-    """Sample the mean BGR color of the ring surrounding a mask region."""
-    ring_big = cv2.dilate(mask, np.ones((9, 9), np.uint8))
-    ring = cv2.bitwise_and(ring_big, cv2.bitwise_not(mask))
-    if ring.any():
-        b, g, r, _ = cv2.mean(src_img, mask=ring)
-    else:
-        b, g, r, _ = cv2.mean(src_img, mask=mask)
-    return int(b), int(g), int(r)
 
 
 def _fill_photo(img: np.ndarray, mask: np.ndarray) -> np.ndarray:
@@ -136,22 +116,21 @@ def remove_text(
         if dilate_px > 0:
             tmp = cv2.dilate(tmp, np.ones((dilate_px, dilate_px), np.uint8), iterations=1)
 
-        if is_flat_background(image, tmp):
-            # Solid-colour region: fill with the in-block background colour
-            # (majority k-means cluster of the crop interior).  This avoids
-            # sampling the outer ring which can hit the dark photo background
-            # outside solid colour blocks like red labels or white boxes.
-            b, g, r = _block_bg_color(crop)
-            result[tmp > 0] = [b, g, r]
+        if is_flat_block(crop):
+            # Solid-colour block: fill with the dominant colour sampled from
+            # the box interior (avoids reading the photo background outside
+            # the label/white-box boundary).
+            dom_color, _ = dominant_color_ratio(crop)
+            result[tmp > 0] = [int(dom_color[0]), int(dom_color[1]), int(dom_color[2])]
             flat_debug = cv2.bitwise_or(flat_debug, tmp)
         else:
-            # Photo/complex region: queue for LaMa batch inpainting
+            # Photo/complex region: queue for LaMa batch inpainting.
             photo_mask = cv2.bitwise_or(photo_mask, tmp)
 
     if debug_mask_path:
         vis = np.zeros((img_h, img_w, 3), dtype=np.uint8)
-        vis[flat_debug > 0] = (0, 255, 0)   # green = flat fill
-        vis[photo_mask > 0] = (0, 0, 255)   # red = LaMa
+        vis[flat_debug > 0] = (0, 0, 255)   # red   = flat-fill (solid colour block)
+        vis[photo_mask > 0] = (0, 255, 0)   # green = LaMa      (photo/complex region)
         cv2.imwrite(debug_mask_path, vis)
 
     # Process all photo regions in one LaMa call (more efficient than per-block)
